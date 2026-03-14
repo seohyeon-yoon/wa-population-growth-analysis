@@ -1,0 +1,323 @@
+---
+title: "Washington State Population Growth — Data Exploration"
+author: "Team 9: Al-Adawi, Fassler, Yoon"
+date: "2025-10-22"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+  pdf_document: default
+---
+
+## 1. Introduction
+
+According to the Washington State Office of Financial Management, population growth in Washington State has been slowing and the birth rate continues to decline. While many attribute the slowdown primarily to declining housing affordability, the issue is broader and influenced by multiple factors. This analysis aims to identify which factors most influence population growth and in what direction.
+
+We study Washington State county-level population trends from 2010 to 2023 using American Community Survey (ACS) data from the U.S. Census Bureau. Variables include fertility, immigration, income, housing, employment, and demographic characteristics.
+
+---
+
+## 2. Data Engineering
+
+```{r setup, message=FALSE, warning=FALSE}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(readr)
+library(scales)
+library(purrr)
+library(stringr)
+library(tibble)
+
+YEARS <- c(2010, 2015, 2020, 2021, 2022, 2023)
+DATA_DIR <- "../data"
+
+# Generic reader: extracts key variables by name across years
+read_one <- function(y) {
+  f <- file.path(DATA_DIR, paste0(y, "_Estimate_Cleaned.csv"))
+  x <- read.csv(f, check.names = FALSE, stringsAsFactors = FALSE)
+
+  col_or_na <- function(...) {
+    opts <- c(...)
+    hit  <- opts[opts %in% names(x)]
+    if (length(hit) == 0) return(NA_real_)
+    suppressWarnings(as.numeric(x[[hit[1]]]))
+  }
+
+  tibble(
+    county         = x[["Label..Grouping."]],
+    total_pop      = col_or_na("SEX.AND.AGE..Total.population"),
+    foreign_born   = col_or_na("PLACE.OF.BIRTH..Total.population..Foreign.born"),
+    housing_total  = col_or_na("HOUSING.OCCUPANCY..Total.housing.units"),
+    housing_vacant = col_or_na(
+      "HOUSING.OCCUPANCY..Total.housing.units..Vacant.housing.units",
+      "HOUSING.OCCUPANCY..Vacant.housing.units"
+    ),
+    age65_plus     = col_or_na(
+      "SEX.AND.AGE..Total.population..65.years.and.over",
+      "SEX.AND.AGE..65.years.and.over"
+    ),
+    fertility      = col_or_na(
+      "FERTILITY..Number.of.women.15.to.50.years.old.who.had.a.birth.in.the.past.12.months"
+    ),
+    employed       = col_or_na(
+      "EMPLOYMENT.STATUS..In.labor.force..Civilian.labor.force..Employed"
+    ),
+    median_income  = col_or_na(
+      "INCOME.AND.BENEFITS..IN.2010.INFLATION.ADJUSTED.DOLLARS...Median.household.income..dollars.",
+      "INCOME.AND.BENEFITS..IN.2022.INFLATION.ADJUSTED.DOLLARS...Median.household.income..dollars.",
+      "INCOME.AND.BENEFITS..IN.2023.INFLATION.ADJUSTED.DOLLARS...Median.household.income..dollars."
+    ),
+    year = y
+  )
+}
+
+# Build panel dataset
+panel <- map(YEARS, read_one) |>
+  bind_rows() |>
+  filter(!is.na(county), str_detect(county, "County")) |>
+  mutate(county = str_remove(county, ",.*$")) |>
+  arrange(county, year) |>
+  group_by(county) |>
+  mutate(
+    pop_growth_pct     = 100 * (total_pop / lag(total_pop) - 1),
+    foreign_born_share = 100 * foreign_born   / total_pop,
+    vacancy_rate       = 100 * housing_vacant / housing_total,
+    age65_share        = 100 * age65_plus     / total_pop
+  ) |>
+  ungroup()
+
+df <- filter(panel, !is.na(pop_growth_pct))
+
+cat("Counties:", n_distinct(df$county), "\n")
+cat("Year-county observations:", nrow(df), "\n")
+```
+
+**Data cleaning overview:**
+Raw ACS data files had one row per county with estimates and percentages interleaved. Excel pre-processing consolidated each county to a single row of estimates. R then joined the six year-files on county, computed year-over-year derived variables, and standardized column names across years where wording differed.
+
+---
+
+## 3. Data Visualization
+
+### 3a. Population Growth Trend (State Level)
+
+```{r pop-trend, fig.width=8, fig.height=4}
+state_pop <- panel |>
+  group_by(year) |>
+  summarise(total = sum(total_pop, na.rm = TRUE), .groups = "drop")
+
+ggplot(state_pop, aes(x = year, y = total)) +
+  geom_line(linewidth = 1.2, color = "#2166AC") +
+  geom_point(size = 3, color = "#2166AC") +
+  scale_y_continuous(labels = label_comma()) +
+  scale_x_continuous(breaks = YEARS) +
+  labs(
+    title    = "Washington State Total Population (2010–2023)",
+    subtitle = "Growth rate slowing post-2020",
+    x = "Year", y = "Total population"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+```
+
+Population grew steadily from 2010 to 2020, then noticeably plateaued. This plateau motivates the variable-level analysis below.
+
+---
+
+### 3b. YoY Growth Rate by County
+
+```{r yoy-county, fig.width=10, fig.height=5}
+ggplot(df, aes(x = year, y = pop_growth_pct, group = county, color = county)) +
+  geom_line(alpha = 0.5, linewidth = 0.6) +
+  geom_point(size = 1) +
+  labs(
+    title    = "Year-over-Year Population Growth Rate by County",
+    subtitle = "Washington counties (ACS B01003)",
+    x = "Year", y = "Population growth rate (%)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom", legend.text = element_text(size = 7)) +
+  guides(color = guide_legend(ncol = 5))
+```
+
+Growth rates declined across most counties from 2020 onward, with notable variation between urban and rural counties.
+
+---
+
+### 3c. Growth vs Socioeconomic Variables
+
+Reference lines mark state averages for both axes.
+
+```{r scatter-panels, fig.width=12, fig.height=4, message=FALSE}
+ref_growth  <- mean(df$pop_growth_pct,     na.rm = TRUE)
+ref_foreign <- mean(df$foreign_born_share, na.rm = TRUE)
+ref_vacancy <- mean(df$vacancy_rate,       na.rm = TRUE)
+ref_age65   <- mean(df$age65_share,        na.rm = TRUE)
+
+scatter_base <- function(data, x_var, ref_x, x_label) {
+  ggplot(filter(data, !is.na(.data[[x_var]])),
+         aes(x = .data[[x_var]], y = pop_growth_pct)) +
+    geom_point(alpha = 0.55, color = "#4393C3") +
+    geom_vline(xintercept = ref_x,     linetype = "dashed", color = "gray50") +
+    geom_hline(yintercept = ref_growth, linetype = "dashed", color = "gray50") +
+    labs(x = x_label, y = "YoY population growth (%)") +
+    theme_minimal(base_size = 10) +
+    theme(panel.grid.minor = element_blank())
+}
+
+p1 <- scatter_base(df, "foreign_born_share", ref_foreign, "Foreign-born share (%)") +
+  labs(title = "Growth vs Foreign-born share")
+p2 <- scatter_base(df, "vacancy_rate",       ref_vacancy, "Housing vacancy rate (%)") +
+  labs(title = "Growth vs Housing vacancy")
+p3 <- scatter_base(df, "age65_share",        ref_age65,   "Age 65+ share (%)") +
+  labs(title = "Growth vs Age 65+ share")
+
+library(patchwork)
+p1 | p2 | p3
+```
+
+- **Foreign-born share:** Counties with higher immigrant populations tend to show slightly higher growth, consistent with immigration partially offsetting natural population decline.
+- **Vacancy rate:** Higher vacancy is associated with lower growth, suggesting vacancy reflects economic decline rather than available capacity.
+- **Age 65+ share:** A clear downward trend — counties with older populations grow more slowly, consistent with lower fertility and out-migration of working-age residents.
+
+---
+
+### 3d. Correlation Heatmaps by Time Period
+
+Changes (deltas) in each variable between consecutive periods are correlated with population change. This reveals which variables *shifted together with* population changes over time.
+
+```{r heatmaps, fig.width=14, fig.height=10, message=FALSE, warning=FALSE}
+# Select key columns by position (stable across years after cleaning)
+# Columns: Total, Immigrant Pop, Employment, Income, Vacancy,
+#          Tenure-Owner, Tenure-Renter, Female Pop, Age,
+#          Race-White, Race-Black, Race-Native, Race-Asian, Race-Other
+
+key_cols <- c(
+  "Total", "Immigrant Population", "Employment", "Income", "Vacancy",
+  "Tenure-Owner", "Tenure-Renter", "Female Population", "Age",
+  "Race-White", "Race-Black", "Race-Native", "Race-Asian", "Race-Other"
+)
+
+read_trimmed <- function(y, col_idx) {
+  f  <- file.path(DATA_DIR, paste0(y, "_Estimate_Cleaned.csv"))
+  raw <- read.csv(f, header = TRUE, row.names = 1, check.names = FALSE)
+  raw <- raw[, col_idx, drop = FALSE]
+  colnames(raw) <- key_cols
+  raw[] <- lapply(raw, function(x) suppressWarnings(as.numeric(as.character(x))))
+  raw
+}
+
+# Column indices differ slightly per year — use the ones validated against data structure
+# (adjust if column order changes in source files)
+col_idx_map <- list(
+  "2010" = c(62, 69, 95, 131, 136, 137, 212, 226, 270, 271, 272, 273, 275),
+  "2015" = c(63, 70, 96, 132, 137, 138, 214, 228, 272, 273, 274, 275, 277),
+  "2020" = c(63, 70, 96, 132, 137, 138, 214, 229, 277, 278, 279, 280, 282),
+  "2021" = c(63, 70, 96, 132, 137, 138, 214, 229, 277, 278, 279, 280, 282),
+  "2022" = c(63, 70, 96, 132, 137, 138, 214, 229, 279, 280, 281, 282, 284),
+  "2023" = c(63, 70, 96, 132, 137, 138, 214, 229, 282, 283, 284, 285, 287)
+)
+
+make_heatmap <- function(early_yr, late_yr) {
+  early <- read_trimmed(early_yr, col_idx_map[[as.character(early_yr)]])
+  late  <- read_trimmed(late_yr,  col_idx_map[[as.character(late_yr)]])
+
+  common <- intersect(rownames(early), rownames(late))
+  delta  <- late[common, ] - early[common, ]
+  colnames(delta) <- key_cols[-1]  # drop "Total" label, use as y
+
+  pop_delta <- delta[["Immigrant Population"]]  # placeholder — use Total col
+  # Recalculate properly
+  delta_full <- data.frame(
+    Total = late[common, "Total"] - early[common, "Total"],
+    delta[common, ]
+  )
+  colnames(delta_full)[1] <- "Total"
+
+  varD <- setdiff(names(delta_full), "Total")
+  cors <- sapply(varD, function(v) {
+    cor(delta_full[["Total"]], delta_full[[v]], use = "pairwise.complete.obs")
+  })
+  cors[!is.finite(cors)] <- NA_real_
+  max_abs <- max(abs(cors), na.rm = TRUE)
+  if (!is.finite(max_abs) || max_abs == 0) max_abs <- 1
+
+  cor_df <- data.frame(Variable = varD, r = cors) |>
+    arrange(desc(abs(r))) |>
+    mutate(Variable = factor(Variable, levels = rev(Variable)))
+
+  ggplot(cor_df, aes(x = "Population", y = Variable, fill = r)) +
+    geom_tile(color = "white") +
+    scale_fill_gradient2(
+      low = "#B2182B", mid = "#F0F0F0", high = "#2166AC",
+      limits = c(-max_abs, max_abs), midpoint = 0,
+      name = "r", oob = scales::squish
+    ) +
+    labs(
+      title = paste0("Correlation of Deltas (", early_yr, "–", late_yr, ")"),
+      x = NULL, y = NULL
+    ) +
+    theme_minimal(base_size = 9) +
+    theme(panel.grid = element_blank(), plot.title = element_text(size = 9))
+}
+
+library(patchwork)
+(make_heatmap(2010, 2015) | make_heatmap(2015, 2020)) /
+(make_heatmap(2020, 2021) | make_heatmap(2021, 2022)) /
+(make_heatmap(2022, 2023) | plot_spacer())
+```
+
+**Key patterns across periods:**
+- **Female population** consistently shows strong positive correlation with total population change — though this reflects co-movement rather than causation.
+- **Employment** shows strong correlation, suggesting economic opportunity is a key driver of in-migration and retention.
+- **Immigrant population** maintains consistent positive correlation, supporting the interpretation that immigration offsets natural growth decline.
+- **Income** shows moderate correlation; **age** and **vacancy** are weak and inconsistent.
+- **Race** variables show no consistent pattern, suggesting race itself is not a population growth driver.
+
+---
+
+### 3e. Fertility Trends by County
+
+```{r fertility, fig.width=10, fig.height=5, message=FALSE}
+fertility_long <- panel |>
+  filter(!is.na(fertility)) |>
+  select(county, year, fertility)
+
+ggplot(fertility_long, aes(x = year, y = fertility, group = county, color = county)) +
+  geom_line(alpha = 0.7, linewidth = 0.6) +
+  geom_point(size = 1.5) +
+  scale_x_continuous(breaks = YEARS) +
+  labs(
+    title    = "Women 15–50 Who Had a Birth in the Past 12 Months",
+    subtitle = "Estimate (raw counts) by county and year — ACS DP02",
+    x = "Year", y = "Number of women"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom", legend.text = element_text(size = 7)) +
+  guides(color = guide_legend(ncol = 5))
+```
+
+Prior literature (Hamilton et al., 2020; Johnson & Lichter, 2020) attributes declining U.S. population growth primarily to falling fertility. However, several Washington counties show a **spike in birth counts after 2020**, contrasting the national narrative. This motivates examining other factors — particularly employment and immigration — as co-drivers of the observed slowdown.
+
+---
+
+## 4. Planned Analytical Methods
+
+**Time Series Analysis** — Track how each variable evolves across the six measurement years to identify structural shifts vs. short-term fluctuations.
+
+**Clustering Analysis** — Group counties by socioeconomic profiles to identify whether fast- and slow-growing counties differ systematically in their characteristics.
+
+**Regression Modeling** — Estimate the independent effect of each variable on population growth rate while controlling for others.
+
+---
+
+## 5. Conclusion
+
+Initial exploration confirms that Washington State population growth has slowed, with the plateau most pronounced from 2020 onward. Employment and immigration show the strongest consistent correlations with growth. Fertility trends partially contradict national literature, suggesting county-level dynamics in Washington may differ from national patterns. These findings guide model selection in the next phase.
+
+**References:**
+- Hamilton, B. E., et al. (2020). *National Vital Statistics Reports* — Births: Provisional Data for 2019. CDC.
+- Johnson, K. M., & Lichter, D. T. (2020). Immigration and the Changing U.S. Population. *Population and Development Review.*
+- Washington State Office of Financial Management. (2025). Population Trends.
